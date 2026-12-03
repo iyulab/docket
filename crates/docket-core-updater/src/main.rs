@@ -9,7 +9,7 @@ const IDLE_THRESHOLD_SECS: u64 = 300;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Matches docket-core's own default (crates/docket-core/src/main.rs) —
-    // a deployment host's actual port (e.g. 6500 on labs.iyulab.com) is set
+    // a deployment host's actual address and port are set
     // explicitly by the private install script that registers this
     // binary's scheduled task, not relied on as a silent default here.
     let base =
