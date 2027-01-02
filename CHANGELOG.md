@@ -7,6 +7,24 @@ with an empty or commit-list body. Changes that need a client or an operator to 
 
 Releases before 0.27.0 are described on the [GitHub Releases](https://github.com/iyulab/docket/releases) page.
 
+## [Unreleased]
+
+### Security
+
+- **`serde_json` 1.0.158** (RUSTSEC-2026-0649, -0650, -0659). One of them is a stack overflow while parsing
+  untrusted JSON, which `docket-core` does with every request body. Update the server to this release.
+
+### Added
+
+- **Read-only mode.** Start `docket-core` with `DOCKET_READ_ONLY` set to one line of text and every write is refused
+  with `403` and that text, while reads work as before. Off unless set. `/status` now reports `read_only`.
+- **`GET /refused-writes`** counts the writes a read-only server refused, by UTC day, caller, operation and client.
+  A day without attempts is listed as zero, so it can show that nobody is writing any more.
+
+### Changed
+
+- `rusqlite` 0.43, which updates the bundled SQLite.
+
 ## [0.32.0] - 2026-11-25
 
 ### Security

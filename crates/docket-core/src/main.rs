@@ -17,6 +17,7 @@ use docket_core::{Item, Store, StoreError};
 use serde::{Deserialize, Serialize};
 
 mod auth;
+mod read_only;
 
 #[tokio::main]
 async fn main() {
@@ -35,10 +36,16 @@ async fn main() {
         std::env::var("DOCKET_PASSWORD").ok(),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let app = build_router_with_auth(
+    let read_only = read_only::ReadOnly::from_env(std::env::var("DOCKET_READ_ONLY").ok())
+        .unwrap_or_else(|e| panic!("{e}"));
+    store
+        .set_read_only(read_only.message().is_some())
+        .expect("failed to record the read-only state");
+    let app = build_router_with(
         Arc::new(store),
         std::path::Path::new(&console_dir),
         auth.clone(),
+        read_only.clone(),
     );
 
     let addr: SocketAddr = format!("{bind}:{port}")
@@ -54,6 +61,9 @@ async fn main() {
         eprintln!(
             "WARNING: auth is disabled and {addr} is reachable beyond this machine —              anyone who can connect can read and write every item. Set DOCKET_TOKEN."
         );
+    }
+    if let Some(message) = read_only.message() {
+        println!("read-only: every write is refused with \"{message}\" (DOCKET_READ_ONLY)");
     }
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -110,6 +120,7 @@ fn api_routes() -> Router<Arc<Store>> {
             "/topic-comments/{comment_id}/redact",
             post(redact_topic_comment),
         )
+        .route("/refused-writes", get(refused_writes))
         .route("/tags", get(list_tags))
         .route("/events", get(list_events))
         .route("/topics", get(list_topics))
@@ -216,14 +227,19 @@ async fn track_idle(
 struct StatusBody {
     version: String,
     idle_seconds: u64,
+    read_only: bool,
 }
 
 /// Not wrapped by `track_idle` (see `build_router`) — polling this endpoint
 /// must never reset the idle clock it reports on.
-async fn status_handler(Extension(last_request): Extension<Arc<LastRequest>>) -> Json<StatusBody> {
+async fn status_handler(
+    Extension(last_request): Extension<Arc<LastRequest>>,
+    Extension(read_only): Extension<read_only::ReadOnly>,
+) -> Json<StatusBody> {
     Json(StatusBody {
         version: format!("v{}", env!("CARGO_PKG_VERSION")),
         idle_seconds: last_request.idle_seconds(),
+        read_only: read_only.message().is_some(),
     })
 }
 
@@ -242,27 +258,49 @@ fn build_router(store: Arc<Store>, console_dir: &std::path::Path) -> Router {
 /// Only the API is gated. `/status`, the console's HTML shell and its assets
 /// stay open: they hold no item data, and the console has to load before it
 /// can ask for a token.
+#[cfg(test)]
 fn build_router_with_auth(
     store: Arc<Store>,
     console_dir: &std::path::Path,
     auth: auth::Auth,
 ) -> Router {
+    build_router_with(store, console_dir, auth, read_only::ReadOnly::default())
+}
+
+/// The full form: [`build_router_with_auth`], refusing writes when `read_only`
+/// says so (ADR-0030).
+fn build_router_with(
+    store: Arc<Store>,
+    console_dir: &std::path::Path,
+    auth: auth::Auth,
+    read_only: read_only::ReadOnly,
+) -> Router {
     let static_service =
         tower_http::services::ServeDir::new(console_dir).fallback(spa_fallback(console_dir));
     let last_request = Arc::new(LastRequest::new());
 
-    let gated = || api_routes().layer(middleware::from_fn(auth::require_token));
+    // `route_layer`, not `layer`: a path that is no route stays a 404 instead of
+    // being refused and counted as an attempted write.
+    let gated = || {
+        api_routes()
+            .route_layer(middleware::from_fn_with_state(
+                store.clone(),
+                read_only::refuse_writes,
+            ))
+            .layer(middleware::from_fn(auth::require_token))
+    };
     let tracked = Router::new()
         .merge(gated())
         .nest("/api", gated())
         .fallback_service(static_service)
         .layer(middleware::from_fn(track_idle))
-        .with_state(store);
+        .with_state(store.clone());
 
     Router::new()
         .route("/status", get(status_handler))
         .merge(tracked)
         .layer(Extension(auth))
+        .layer(Extension(read_only))
         .layer(Extension(last_request))
 }
 
@@ -1004,6 +1042,13 @@ async fn remove_item_tags(
     Json(req): Json<TagsRequest>,
 ) -> Result<Json<Vec<String>>, ApiError> {
     Ok(Json(store.remove_tags(&id, &req.tags)?))
+}
+
+/// Who tried to write while the server was read-only, by day (ADR-0030).
+async fn refused_writes(
+    State(store): State<Arc<Store>>,
+) -> Result<Json<docket_core::domain::RefusedWrites>, ApiError> {
+    Ok(Json(store.refused_writes()?))
 }
 
 #[derive(Deserialize)]
@@ -4794,6 +4839,187 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(only_password.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    const FROZEN: &str = "Moved: file new work in the new queue";
+
+    fn frozen_app(store: &Arc<Store>, token: Option<&str>) -> Router {
+        build_router_with(
+            store.clone(),
+            std::path::Path::new("/nonexistent-console-dir-for-tests"),
+            auth::Auth::from_env(token.map(String::from), None).unwrap(),
+            read_only::ReadOnly::from_env(Some(FROZEN.to_string())).unwrap(),
+        )
+    }
+
+    /// Every write route the API has, called with a body it would accept. The
+    /// item, its state, its tags and thread, the workers and the aliases must
+    /// all read back as they were (ADR-0030).
+    #[tokio::test]
+    async fn read_only_refuses_every_write_with_the_configured_line_and_changes_nothing() {
+        let store = Arc::new(Store::open(":memory:").expect("in-memory store opens"));
+        let item = store
+            .create_item("acme/widget", "t", None, &["a".to_string()], Some("acme/r"))
+            .unwrap();
+        let comment = store.add_comment(&item.id, "acme/r", "first").unwrap();
+        store.register_worker("acme/w", &[]).unwrap();
+        store.put_alias("acme/old", "acme/r").unwrap();
+        let app = frozen_app(&store, None);
+        let snapshot = || async {
+            let mut all = Vec::new();
+            for uri in [
+                "/items".to_string(),
+                "/workers/acme%2Fw".to_string(),
+                format!("/items/{}/comments", item.id),
+                "/topic-comments?topic=acme%2Fwidget".to_string(),
+                "/aliases".to_string(),
+                "/api/items".to_string(),
+            ] {
+                let resp = app.clone().oneshot(get_request(&uri, None)).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "reads keep working: {uri}");
+                all.push(json_body(resp).await);
+            }
+            all
+        };
+        let before = snapshot().await;
+
+        let it = format!("/items/{}", item.id);
+        let by = serde_json::json!({"author": "acme/r", "worker_id": "acme/r", "reason": "x",
+            "duplicate_of_id": item.id, "tags": ["b"], "requester": "acme/z", "body": "x",
+            "topic": "acme/widget", "title": "x", "id": "acme/w", "topics": ["x"],
+            "alias": "acme/p", "canonical": "acme/q"});
+        let mut writes = vec![
+            ("POST", "/workers".to_string()),
+            ("POST", "/items".to_string()),
+            ("PATCH", it.clone()),
+            ("DELETE", it.clone()),
+            ("DELETE", format!("{it}/tags")),
+            ("POST", format!("{it}/comments/{}/redact", comment.id)),
+            ("POST", "/topic-comments".to_string()),
+            ("POST", "/topic-comments/x/redact".to_string()),
+            ("POST", "/aliases".to_string()),
+            ("DELETE", "/aliases?alias=acme%2Fold".to_string()),
+        ];
+        for op in [
+            "claim",
+            "submit",
+            "approve",
+            "remove",
+            "merge",
+            "force-close",
+            "force-approve",
+            "reject",
+            "reopen",
+            "block",
+            "defer",
+            "archive",
+            "redact",
+            "tags",
+            "comments",
+        ] {
+            writes.push(("POST", format!("{it}/{op}")));
+        }
+        for (method, uri) in &writes {
+            for uri in [uri.clone(), format!("/api{uri}")] {
+                let resp = app
+                    .clone()
+                    .oneshot(json_request(method, &uri, by.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+                assert_eq!(json_body(resp).await["error"], FROZEN, "{method} {uri}");
+            }
+        }
+        assert_eq!(snapshot().await, before);
+
+        let counted: i64 = store
+            .refused_writes()
+            .unwrap()
+            .days
+            .iter()
+            .map(|d| d.count)
+            .sum();
+        assert_eq!(counted as usize, writes.len() * 2);
+    }
+
+    #[tokio::test]
+    async fn refused_writes_report_names_the_caller_the_operation_and_the_client() {
+        let store = Arc::new(Store::open(":memory:").expect("in-memory store opens"));
+        store.set_read_only(true).unwrap();
+        let app = frozen_app(&store, None);
+        for uri in ["/items/142/claim", "/api/items/7/claim"] {
+            let mut request = json_request("POST", uri, serde_json::json!({"worker_id": "acme/w"}));
+            request
+                .headers_mut()
+                .insert("user-agent", "a-script/1".parse().unwrap());
+            app.clone().oneshot(request).await.unwrap();
+        }
+        // No body and no agent: still an attempt, by someone unnamed.
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/items/142/archive")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let report = json_body(
+            app.oneshot(get_request("/refused-writes", None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(report["read_only_since"].as_i64().is_some());
+        let today = &report["days"][0];
+        assert_eq!(today["count"], 3);
+        // Root and `/api` are one route; the item id is not part of it.
+        let first = &today["callers"][0];
+        assert_eq!(first["identity"], "acme/w");
+        assert_eq!(first["operation"], "POST /items/{id}/claim");
+        assert_eq!(first["client"], "a-script/1");
+        assert_eq!(first["count"], 2);
+        let second = &today["callers"][1];
+        assert_eq!(second["identity"], "unknown");
+        assert_eq!(second["client"], "");
+    }
+
+    /// Only an attempt that would otherwise have written counts: not one without
+    /// the token, and not one to a path that is no route.
+    #[tokio::test]
+    async fn read_only_does_not_count_unauthenticated_or_unrouted_requests() {
+        let store = Arc::new(Store::open(":memory:").expect("in-memory store opens"));
+        let app = frozen_app(&store, Some(TEST_TOKEN));
+        let body = serde_json::json!({"topic": "t", "title": "x"});
+
+        let resp = app
+            .clone()
+            .oneshot(json_request("POST", "/items", body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        for uri in ["/no-such-route", "/api/no-such-route"] {
+            let mut request = json_request("POST", uri, body.clone());
+            request.headers_mut().insert(
+                "authorization",
+                format!("Bearer {TEST_TOKEN}").parse().unwrap(),
+            );
+            let resp = app.clone().oneshot(request).await.unwrap();
+            assert_ne!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+        assert!(store.refused_writes().unwrap().days.is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_says_whether_the_server_is_read_only() {
+        let store = Arc::new(Store::open(":memory:").expect("in-memory store opens"));
+        for (app, expected) in [(test_app(), false), (frozen_app(&store, None), true)] {
+            let resp = app.oneshot(get_request("/status", None)).await.unwrap();
+            assert_eq!(json_body(resp).await["read_only"], expected);
+        }
     }
 
     /// Without `DOCKET_TOKEN` nothing changes: no header is demanded.

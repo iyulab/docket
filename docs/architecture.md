@@ -193,6 +193,8 @@ it reaches a worker through `list_items`/`search_items`' `report_drift` flag, wh
 answering about an identity the caller already named instead of becoming a standing report.
 Unlike the buttoned operations above, neither `redact` nor the alias endpoints have a console
 surface today — HTTP (or a raw client atop it) is the only way to reach them.
+`GET /refused-writes` ([ADR-0030](decisions/ADR-0030-read-only-mode.md)) is HTTP-only too: it answers an
+operator's question about the deployment, not a worker's about its work.
 `claim`/`submit`/`approve`/`reject`/`reopen`/`archive`/`block`/`defer` are all MCP tools. `force-approve` in particular must stay off MCP — exposing it there would let
 a worker approve its own (or another item's) completion without ever reaching `resolved`, exactly
 the shortcut the `claim → submit → approve` split exists to prevent (see

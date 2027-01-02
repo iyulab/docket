@@ -55,6 +55,23 @@ its own environment: `docket-mcp`, `docket-cc` and `docket-core-updater` read `D
 console asks for it once and keeps it in the browser. Give the clients the token **before** setting it
 on the server, or they get `401` in between.
 
+To stop a server from changing while it stays readable — it is being replaced, or kept as an archive —
+start it with `DOCKET_READ_ONLY` set to one line of text. Every write is then refused with `403` and that
+text, and every read works as before; unset it and restart to accept writes again. `/status` reports
+`read_only`. `GET /refused-writes` says who is still trying, by UTC day, newest first:
+
+```json
+{"read_only_since": 1800403200000,
+ "days": [{"day": "2027-01-21", "count": 0, "callers": []},
+          {"day": "2027-01-20", "count": 2, "callers": [
+            {"identity": "acme/widget", "operation": "POST /items", "client": "", "count": 2,
+             "last_at": 1800406800000}]}]}
+```
+
+A day without attempts is listed with `0`. `identity` is what the request named, or `unknown` for calls
+that carry none (tagging, archiving); `client` is the `User-Agent`, empty for `docket-mcp`. See
+[ADR-0030](decisions/ADR-0030-read-only-mode.md).
+
 ## 2. Install the clients
 
 ```bash

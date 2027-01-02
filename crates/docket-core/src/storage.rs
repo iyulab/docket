@@ -5,8 +5,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::domain::{
-    Alias, AliasMap, Comment, Event, IdentityCount, Item, RelatedItemRef, RelatedRelation,
-    Resolution, SortOrder, State, TagCount, TagMatch, TopicComment, TopicCount, Worker,
+    Alias, AliasMap, Comment, Event, IdentityCount, Item, RefusedCaller, RefusedDay, RefusedWrites,
+    RelatedItemRef, RelatedRelation, Resolution, SortOrder, State, TagCount, TagMatch,
+    TopicComment, TopicCount, Worker,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -174,6 +175,25 @@ impl Store {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 next INTEGER NOT NULL
             );
+            -- Writes refused while the server was read-only (ADR-0030), one row per
+            -- day and caller rather than per attempt, so a client retrying in a
+            -- loop grows a number and not the table. `day` is a UTC date.
+            CREATE TABLE IF NOT EXISTS refused_writes (
+                day       TEXT NOT NULL,
+                identity  TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                client    TEXT NOT NULL,
+                count     INTEGER NOT NULL,
+                last_at   INTEGER NOT NULL,
+                PRIMARY KEY (day, identity, operation, client)
+            );
+            -- At most one row: when the current read-only period began. Without
+            -- it a day with no refusals cannot be told from a day on which
+            -- nothing was being refused.
+            CREATE TABLE IF NOT EXISTS read_only_period (
+                id    INTEGER PRIMARY KEY CHECK (id = 1),
+                since INTEGER NOT NULL
+            );
             CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
                 title, body, content='items', content_rowid='rowid'
             );
@@ -278,6 +298,107 @@ impl Store {
             conn: Mutex::new(conn),
             alias_generation: std::sync::atomic::AtomicU64::new(0),
             alias_cache: std::sync::RwLock::new(None),
+        })
+    }
+
+    /// Records whether this server is refusing writes (ADR-0030). A period that
+    /// is already running keeps its start across a restart; leaving read-only
+    /// ends it. Refusals already counted are kept either way.
+    pub fn set_read_only(&self, on: bool) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if on {
+            conn.execute(
+                "INSERT OR IGNORE INTO read_only_period (id, since) VALUES (1, ?1)",
+                params![now_millis()],
+            )?;
+        } else {
+            conn.execute("DELETE FROM read_only_period", [])?;
+        }
+        Ok(())
+    }
+
+    /// Counts one refused write against today (UTC) and its caller.
+    pub fn record_refused_write(
+        &self,
+        identity: &str,
+        operation: &str,
+        client: &str,
+    ) -> Result<()> {
+        self.record_refused_write_at(now_millis(), identity, operation, client)
+    }
+
+    fn record_refused_write_at(
+        &self,
+        at: i64,
+        identity: &str,
+        operation: &str,
+        client: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO refused_writes (day, identity, operation, client, count, last_at)
+             VALUES (date(?1 / 1000, 'unixepoch'), ?2, ?3, ?4, 1, ?1)
+             ON CONFLICT(day, identity, operation, client)
+             DO UPDATE SET count = count + 1, last_at = excluded.last_at",
+            params![at, identity, operation, client],
+        )?;
+        Ok(())
+    }
+
+    /// Refused writes by UTC day, newest first. Every day of the running
+    /// read-only period is present, so a quiet day reads as an explicit zero;
+    /// outside a period only the days that refused something are.
+    pub fn refused_writes(&self) -> Result<RefusedWrites> {
+        self.refused_writes_at(now_millis())
+    }
+
+    fn refused_writes_at(&self, now: i64) -> Result<RefusedWrites> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let since: Option<i64> = conn
+            .query_row("SELECT since FROM read_only_period", [], |row| row.get(0))
+            .optional()?;
+        let mut days: std::collections::BTreeMap<String, RefusedDay> = Default::default();
+        if let Some(since) = since {
+            let mut stmt = conn.prepare(
+                "WITH RECURSIVE span(day) AS (
+                     SELECT date(?1 / 1000, 'unixepoch')
+                     UNION ALL
+                     SELECT date(day, '+1 day') FROM span
+                     WHERE day < date(?2 / 1000, 'unixepoch')
+                 ) SELECT day FROM span",
+            )?;
+            for day in stmt.query_map(params![since, now], |row| row.get::<_, String>(0))? {
+                let day = day?;
+                days.insert(day.clone(), RefusedDay::empty(day));
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT day, identity, operation, client, count, last_at FROM refused_writes
+             ORDER BY day, count DESC, identity, operation, client",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                RefusedCaller {
+                    identity: row.get(1)?,
+                    operation: row.get(2)?,
+                    client: row.get(3)?,
+                    count: row.get(4)?,
+                    last_at: row.get(5)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (day, caller) = row?;
+            let entry = days
+                .entry(day.clone())
+                .or_insert_with(|| RefusedDay::empty(day));
+            entry.count += caller.count;
+            entry.callers.push(caller);
+        }
+        Ok(RefusedWrites {
+            read_only_since: since,
+            days: days.into_values().rev().collect(),
         })
     }
 
@@ -7597,5 +7718,83 @@ mod tests {
         let (events, _) = store.list_events("acme/commenter", 0, 50).unwrap();
         let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["comment"], "only what the commenter took part in");
+    }
+
+    const DAY: i64 = 86_400_000;
+    /// 2027-01-20T00:00:00Z.
+    const JAN_20: i64 = 1_800_403_200_000;
+
+    fn begin_read_only_at(store: &Store, at: i64) {
+        store.set_read_only(true).unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute("UPDATE read_only_period SET since = ?1", params![at])
+            .unwrap();
+    }
+
+    #[test]
+    fn refused_writes_are_counted_per_day_and_caller() {
+        let store = open_test_store();
+        begin_read_only_at(&store, JAN_20);
+        for (at, who) in [
+            (JAN_20, "acme/a"),
+            (JAN_20 + DAY - 1, "acme/a"),
+            (JAN_20 + 5, "acme/b"),
+            (JAN_20 + DAY, "acme/a"),
+        ] {
+            store
+                .record_refused_write_at(at, who, "POST /items", "curl/8")
+                .unwrap();
+        }
+        let report = store.refused_writes_at(JAN_20 + DAY).unwrap();
+        let days: Vec<(&str, i64)> = report
+            .days
+            .iter()
+            .map(|d| (d.day.as_str(), d.count))
+            .collect();
+        assert_eq!(days, [("2027-01-21", 1), ("2027-01-20", 3)]);
+        let first = &report.days[1].callers;
+        assert_eq!((first[0].identity.as_str(), first[0].count), ("acme/a", 2));
+        assert_eq!(first[0].last_at, JAN_20 + DAY - 1);
+        assert_eq!((first[1].identity.as_str(), first[1].count), ("acme/b", 1));
+    }
+
+    #[test]
+    fn a_quiet_day_in_a_read_only_period_is_an_explicit_zero() {
+        let store = open_test_store();
+        begin_read_only_at(&store, JAN_20 + 5);
+        store
+            .record_refused_write_at(JAN_20 + DAY, "acme/a", "POST /items", "")
+            .unwrap();
+        let report = store.refused_writes_at(JAN_20 + 3 * DAY).unwrap();
+        let counts: Vec<i64> = report.days.iter().map(|d| d.count).collect();
+        assert_eq!(counts, [0, 0, 1, 0]);
+        assert_eq!(report.read_only_since, Some(JAN_20 + 5));
+    }
+
+    #[test]
+    fn a_restart_keeps_the_period_and_the_counts_and_leaving_ends_only_the_period() {
+        let dir = std::env::temp_dir().join(format!("docket-refused-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("docket.db");
+        let path = path.to_str().unwrap();
+        {
+            let store = Store::open(path).unwrap();
+            begin_read_only_at(&store, JAN_20);
+            store
+                .record_refused_write_at(JAN_20, "acme/a", "POST /items", "")
+                .unwrap();
+        }
+        let store = Store::open(path).unwrap();
+        store.set_read_only(true).unwrap();
+        let report = store.refused_writes_at(JAN_20).unwrap();
+        assert_eq!(report.read_only_since, Some(JAN_20));
+        assert_eq!(report.days[0].count, 1);
+
+        store.set_read_only(false).unwrap();
+        let report = store.refused_writes_at(JAN_20 + 3 * DAY).unwrap();
+        assert_eq!(report.read_only_since, None);
+        assert_eq!(report.days.len(), 1, "no zero days outside a period");
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

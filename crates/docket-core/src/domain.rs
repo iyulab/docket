@@ -393,6 +393,50 @@ pub struct RelatedItemRef {
     pub relation: RelatedRelation,
 }
 
+/// Writes refused while the server was read-only
+/// ([ADR-0030](../../../docs/decisions/ADR-0030-read-only-mode.md)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedWrites {
+    /// Epoch millis the running read-only period began; `null` when the server
+    /// accepts writes.
+    pub read_only_since: Option<i64>,
+    /// Newest first.
+    pub days: Vec<RefusedDay>,
+}
+
+/// One UTC day of refused writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedDay {
+    /// `YYYY-MM-DD`.
+    pub day: String,
+    pub count: i64,
+    /// Most attempts first.
+    pub callers: Vec<RefusedCaller>,
+}
+
+impl RefusedDay {
+    pub fn empty(day: String) -> Self {
+        Self {
+            day,
+            count: 0,
+            callers: Vec::new(),
+        }
+    }
+}
+
+/// Who attempted a refused write, as far as the request said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedCaller {
+    /// The worker id, author or requester the request named, else `unknown`.
+    pub identity: String,
+    /// Method and route, e.g. `POST /items/{id}/claim`.
+    pub operation: String,
+    /// The `User-Agent` it sent; empty when it sent none, as `docket-mcp` does.
+    pub client: String,
+    pub count: i64,
+    pub last_at: i64,
+}
+
 /// One row of `list_tags` — a tag and how many items currently carry it,
 /// so a caller can browse existing vocabulary before inventing a new tag
 /// string (avoids synonym drift, e.g. "release-pending" vs "awaiting-release").
