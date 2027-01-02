@@ -578,6 +578,24 @@ mod tests {
     struct CoreProcess {
         child: std::process::Child,
         base_url: String,
+        /// Kept open: the server prints more than the line that was read, and a
+        /// closed pipe would kill it.
+        _stdout: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    /// Waits for the line `docket-core` prints once it is bound and returns the
+    /// address in it. The tests start it on port 0: a fixed port fails whenever
+    /// anything else on the machine happens to hold it.
+    fn bound_url(stdout: &mut std::io::BufReader<std::process::ChildStdout>) -> String {
+        use std::io::BufRead;
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .expect("docket-core's stdout is readable");
+        line.split_whitespace()
+            .find(|word| word.starts_with("http://"))
+            .unwrap_or_else(|| panic!("docket-core did not say where it listens: {line:?}"))
+            .to_string()
     }
 
     impl Drop for CoreProcess {
@@ -606,17 +624,23 @@ mod tests {
             .unwrap_or_else(|| exe.parent().and_then(|p| p.parent()).unwrap().join(name))
     }
 
-    async fn spawn_core(port: u16, db_path: &Path) -> CoreProcess {
+    async fn spawn_core(db_path: &Path) -> CoreProcess {
         let binary = docket_core_binary();
-        let child = std::process::Command::new(&binary)
-            .env("DOCKET_PORT", port.to_string())
+        let mut child = std::process::Command::new(&binary)
+            .env("DOCKET_PORT", "0")
+            .stdout(std::process::Stdio::piped())
             .env("DOCKET_DB_PATH", db_path)
             .spawn()
             .unwrap_or_else(|e| {
                 panic!("failed to spawn {binary:?} (run `cargo build -p docket-core` first): {e}")
             });
-        let base_url = format!("http://127.0.0.1:{port}");
-        let process = CoreProcess { child, base_url };
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let base_url = bound_url(&mut stdout);
+        let process = CoreProcess {
+            child,
+            base_url,
+            _stdout: stdout,
+        };
         let client = reqwest::Client::new();
         for _ in 0..50 {
             if client
@@ -643,7 +667,7 @@ mod tests {
         std::fs::create_dir_all(&test_dir).unwrap();
         let db_path = test_dir.join("sync.db");
         let projection_root = test_dir.join("projection");
-        let core = spawn_core(18430, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let client = http_client();
 
         let created: serde_json::Value = client
@@ -719,7 +743,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&test_dir).unwrap();
         let db_path = test_dir.join("sync.db");
-        let core = spawn_core(18431, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let client = http_client();
 
         for ghost in ["ghost", "iyulab/ghost"] {
@@ -739,7 +763,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-cc-hook-test-{}", std::process::id()));
         std::fs::create_dir_all(&test_dir).unwrap();
         let db_path = test_dir.join("hook.db");
-        let core = spawn_core(18432, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let client = http_client();
 
         client
@@ -775,7 +799,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&test_dir).unwrap();
         let db_path = test_dir.join("hook.db");
-        let core = spawn_core(18433, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let client = http_client();
 
         let summary = hook_summary(

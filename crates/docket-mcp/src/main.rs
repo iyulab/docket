@@ -3136,6 +3136,24 @@ mod tests {
     struct CoreProcess {
         child: Child,
         base_url: String,
+        /// Kept open: the server prints more than the line that was read, and a
+        /// closed pipe would kill it.
+        _stdout: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    /// Waits for the line `docket-core` prints once it is bound and returns the
+    /// address in it. The tests start it on port 0: a fixed port fails whenever
+    /// anything else on the machine happens to hold it.
+    fn bound_url(stdout: &mut std::io::BufReader<std::process::ChildStdout>) -> String {
+        use std::io::BufRead;
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .expect("docket-core's stdout is readable");
+        line.split_whitespace()
+            .find(|word| word.starts_with("http://"))
+            .unwrap_or_else(|| panic!("docket-core did not say where it listens: {line:?}"))
+            .to_string()
     }
 
     impl Drop for CoreProcess {
@@ -3206,34 +3224,36 @@ mod tests {
         );
     }
 
-    async fn spawn_core(port: u16, db_path: &std::path::Path) -> CoreProcess {
-        spawn_core_with_token(port, db_path, None).await
+    async fn spawn_core(db_path: &std::path::Path) -> CoreProcess {
+        spawn_core_with_token(db_path, None).await
     }
 
-    async fn spawn_core_with_token(
-        port: u16,
-        db_path: &std::path::Path,
-        token: Option<&str>,
-    ) -> CoreProcess {
+    async fn spawn_core_with_token(db_path: &std::path::Path, token: Option<&str>) -> CoreProcess {
         let binary = docket_core_binary();
         assert_core_binary_is_current(&binary);
         let mut command = Command::new(&binary);
         command
-            .env("DOCKET_PORT", port.to_string())
+            .env("DOCKET_PORT", "0")
+            .stdout(std::process::Stdio::piped())
             .env("DOCKET_DB_PATH", db_path)
             .env_remove("DOCKET_TOKEN")
             .env_remove("DOCKET_PASSWORD");
         if let Some(token) = token {
             command.env("DOCKET_TOKEN", token);
         }
-        let child = command.spawn().unwrap_or_else(|e| {
+        let mut child = command.spawn().unwrap_or_else(|e| {
             panic!("failed to spawn {binary:?} (run `cargo build -p docket-core` first): {e}")
         });
-        let base_url = format!("http://127.0.0.1:{port}");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let base_url = bound_url(&mut stdout);
         // Wrap immediately: `Child::drop` doesn't reap the process, so if the
         // readiness loop below panics before returning, an un-wrapped
         // `child` would leak a zombie instead of being killed by `Drop`.
-        let process = CoreProcess { child, base_url };
+        let process = CoreProcess {
+            child,
+            base_url,
+            _stdout: stdout,
+        };
         let client = reqwest::Client::new();
         for _ in 0..50 {
             if client
@@ -3279,7 +3299,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-auth-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let token = "mcp-e2e-token-0123456789abcdef";
-        let core = spawn_core_with_token(18490, &dir.join("auth.db"), Some(token)).await;
+        let core = spawn_core_with_token(&dir.join("auth.db"), Some(token)).await;
         let url = api_url(&core.base_url, &["items"]);
 
         let with = |t: Option<&str>| {
@@ -3322,7 +3342,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("events.db");
-        let core = spawn_core(18442, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -3412,7 +3432,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("lifecycle.db");
-        let core = spawn_core(18420, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -3515,7 +3535,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-reject-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("reject.db");
-        let core = spawn_core(18425, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -3605,7 +3625,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("block-defer.db");
-        let core = spawn_core(18436, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -3680,7 +3700,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-conflict-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("conflict.db");
-        let core = spawn_core(18421, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -3829,7 +3849,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-workerid-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("workerid.db");
-        let core = spawn_core(18435, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -3920,7 +3940,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-tags-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("tags.db");
-        let core = spawn_core(18422, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -3972,7 +3992,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-search-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("search.db");
-        let core = spawn_core(18423, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4037,7 +4057,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-comments-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("comments.db");
-        let core = spawn_core(18424, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4091,7 +4111,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-ack-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("ack.db");
-        let core = spawn_core(18991, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4221,7 +4241,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-ack-adv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("ack-adv.db");
-        let core = spawn_core(18992, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4251,7 +4271,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("docket-mcp-test-chan-adv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(19123, &dir.join("chan-adv.db")).await;
+        let core = spawn_core(&dir.join("chan-adv.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4437,7 +4457,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("docket-mcp-test-shape-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(18993, &dir.join("shape.db")).await;
+        let core = spawn_core(&dir.join("shape.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4634,7 +4654,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("docket-mcp-test-thread-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(18994, &dir.join("thread.db")).await;
+        let core = spawn_core(&dir.join("thread.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4757,7 +4777,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("docket-mcp-test-tables-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(18995, &dir.join("tables.db")).await;
+        let core = spawn_core(&dir.join("tables.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4906,7 +4926,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("docket-mcp-test-omitted-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(18996, &dir.join("omitted.db")).await;
+        let core = spawn_core(&dir.join("omitted.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -4958,7 +4978,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-archive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("archive.db");
-        let core = spawn_core(18426, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5051,7 +5071,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-topics-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("topics.db");
-        let core = spawn_core(18427, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5090,7 +5110,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("mistarget.db");
-        let core = spawn_core(18441, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5151,7 +5171,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("orphan-no-candidate.db");
-        let core = spawn_core(18444, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5200,7 +5220,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("owned-by.db");
-        let core = spawn_core(18445, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5263,7 +5283,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("report-gaps.db");
-        let core = spawn_core(18446, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5415,7 +5435,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("prefix-only.db");
-        let core = spawn_core(18464, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5471,7 +5491,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("mine-state.db");
-        let core = spawn_core(18465, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5539,7 +5559,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("list-identities.db");
-        let core = spawn_core(18450, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5581,7 +5601,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("report-drift.db");
-        let core = spawn_core(18451, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5677,7 +5697,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("report-drift-topic-scope.db");
-        let core = spawn_core(18453, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5750,7 +5770,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("register-id-advisory.db");
-        let core = spawn_core(18456, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5792,7 +5812,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("register-id-advisory-scoped.db");
-        let core = spawn_core(18457, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5823,7 +5843,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("create-requester-advisory.db");
-        let core = spawn_core(18454, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5876,7 +5896,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("set-requester-advisory.db");
-        let core = spawn_core(18461, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5935,7 +5955,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("set-requester-advisory-scoped.db");
-        let core = spawn_core(18462, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -5973,7 +5993,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("set-assignee-topic-advisory.db");
-        let core = spawn_core(18463, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6047,7 +6067,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("create-topic-spelling.db");
-        let core = spawn_core(18458, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6107,7 +6127,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("create-topic-both.db");
-        let core = spawn_core(18459, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6157,7 +6177,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("create-topic-scoped.db");
-        let core = spawn_core(18460, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6201,7 +6221,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("create-requester-advisory-scoped.db");
-        let core = spawn_core(18455, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6243,7 +6263,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("report-drift-no-identity.db");
-        let core = spawn_core(18452, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6299,7 +6319,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("report-gaps-no-mine.db");
-        let core = spawn_core(18447, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6352,7 +6372,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-paging-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("paging.db");
-        let core = spawn_core(18428, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6405,7 +6425,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-summary-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("summary.db");
-        let core = spawn_core(18429, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6458,7 +6478,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("set-requester.db");
-        let core = spawn_core(18430, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6573,7 +6593,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("set-assignee.db");
-        let core = spawn_core(18443, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6678,7 +6698,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-set-topic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("set-topic.db");
-        let core = spawn_core(18448, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6784,7 +6804,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-question-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("question.db");
-        let core = spawn_core(18440, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6915,7 +6935,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-get-worker-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("get-worker.db");
-        let core = spawn_core(18431, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -6961,7 +6981,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-mine-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("mine.db");
-        let core = spawn_core(18432, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7069,7 +7089,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("state-since.db");
-        let core = spawn_core(18449, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7175,7 +7195,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-order-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("order.db");
-        let core = spawn_core(18437, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7277,7 +7297,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-get-item-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("get-item.db");
-        let core = spawn_core(18433, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7348,7 +7368,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("expand-related.db");
-        let core = spawn_core(18438, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7423,7 +7443,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("list-expand-related.db");
-        let core = spawn_core(18439, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7538,7 +7558,7 @@ mod tests {
             std::env::temp_dir().join(format!("docket-mcp-test-seq-alias-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("seq-alias.db");
-        let core = spawn_core(18434, &db_path).await;
+        let core = spawn_core(&db_path).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7617,7 +7637,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("docket-mcp-test-topic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(19120, &dir.join("topic.db")).await;
+        let core = spawn_core(&dir.join("topic.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7720,7 +7740,7 @@ mod tests {
     async fn item_comments_carry_a_seq_and_resume_after_one() {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-seq-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(19121, &dir.join("seq.db")).await;
+        let core = spawn_core(&dir.join("seq.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),
@@ -7771,7 +7791,7 @@ mod tests {
     async fn cc_tells_a_channel_with_one_line_and_is_off_unless_given() {
         let dir = std::env::temp_dir().join(format!("docket-mcp-test-cc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let core = spawn_core(19122, &dir.join("cc.db")).await;
+        let core = spawn_core(&dir.join("cc.db")).await;
         let server = DocketMcp {
             http: http_client(),
             base_url: core.base_url.clone(),

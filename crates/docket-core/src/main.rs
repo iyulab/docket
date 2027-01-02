@@ -54,6 +54,11 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
+    // The bound address, not the requested one: with port 0 the OS picks the port,
+    // and this line is how whoever started the server learns which.
+    let addr = listener
+        .local_addr()
+        .expect("a bound listener has an address");
     println!("docket-core listening on http://{addr} (db: {db_path})");
     if auth.is_enabled() {
         println!("auth: bearer secret required on the API (DOCKET_TOKEN / DOCKET_PASSWORD)");
